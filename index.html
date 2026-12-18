@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>It's Giving — Live Pose API</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      background: #111;
+      color: #f5f5f5;
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+    }
+    .stage {
+      position: relative;
+      width: 640px;
+      max-width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #000;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    video, #overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    video {
+      transform: scaleX(-1); /* mirror locally to match flip_horizontal=true */
+    }
+    #meme {
+      position: absolute;
+      pointer-events: none;
+      display: none;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      max-width: 720px;
+      justify-content: center;
+    }
+    button {
+      background: #222;
+      color: #fff;
+      border: 1px solid #444;
+      border-radius: 6px;
+      padding: 8px 12px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button:hover { background: #333; }
+    button.active { background: #0a84ff; border-color: #0a84ff; }
+    button.calibrate { background: #1f6f3f; border-color: #2ea043; }
+    #status { font-size: 14px; color: #aaa; }
+  </style>
+</head>
+<body>
+  <div id="status">Starting camera and API session...</div>
+
+  <div class="stage">
+    <video id="video" autoplay playsinline muted></video>
+    <div id="overlay">
+      <img id="meme" alt="Pose reaction" />
+    </div>
+  </div>
+
+  <div class="controls">
+    <button class="calibrate" id="calBtn">Calibrate (7s neutral face)</button>
+  </div>
+  <div class="controls" id="poseButtons"></div>
+
+  <canvas id="canvas" style="display:none;"></canvas>
+
+  <script>
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const meme = document.getElementById("meme");
+    const statusEl = document.getElementById("status");
+    const poseButtonsEl = document.getElementById("poseButtons");
+    const calBtn = document.getElementById("calBtn");
+
+    let sessionId = null;
+    let ws = null;
+    let currentPose = null;
+
+    async function init() {
+      // 1. Open webcam
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+      video.srcObject = stream;
+      await video.play();
+
+      // 2. Create API session (flip_horizontal=false since CSS mirrors the preview)
+      const sRes = await fetch("/sessions?load_saved_calibration=true&flip_horizontal=false", { method: "POST" });
+      const sData = await sRes.json();
+      sessionId = sData.session_id;
+
+      // 3. Build a button for every pose
+      const pRes = await fetch("/poses");
+      const pData = await pRes.json();
+      pData.poses.forEach((pose) => {
+        const btn = document.createElement("button");
+        btn.textContent = pose.replaceAll("_", " ");
+        btn.dataset.pose = pose;
+        btn.onclick = () => forcePose(pose);
+        poseButtonsEl.appendChild(btn);
+      });
+
+      // 4. Calibration button
+      calBtn.onclick = async () => {
+        await fetch(`/sessions/${sessionId}/calibrate/start`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ duration_s: 7.0, warmup_s: 1.5 }),
+        });
+        statusEl.textContent = "Calibrating for 7s — hold a neutral face...";
+        setTimeout(() => (statusEl.textContent = "Calibration finished."), 7500);
+      };
+
+      // 5. Connect WebSocket for live tracking
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(`${proto}://${location.host}/ws/${sessionId}`);
+      ws.onopen = () => {
+        statusEl.textContent = `Live (session ${sessionId.slice(0, 8)})`;
+        sendLoop();
+      };
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        renderOverlay(data);
+      };
+      ws.onclose = () => (statusEl.textContent = "Disconnected");
+    }
+
+    async function forcePose(pose) {
+      if (!sessionId) return;
+      await fetch(`/sessions/${sessionId}/force-pose`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pose, duration_s: 2.5 }),
+      });
+    }
+
+    function sendLoop() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (video.readyState >= 2) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        // Draw mirrored so coordinates match the mirrored <video> element
+        ctx.save();
+        ctx.scale(-1, 1);
+        ctx.drawImage(video, -canvas.width, 0, canvas.width, canvas.height);
+        ctx.restore();
+
+        canvas.toBlob((blob) => {
+          if (blob && ws.readyState === WebSocket.OPEN) {
+            blob.arrayBuffer().then((buf) => ws.send(buf));
+          }
+        }, "image/jpeg", 0.7);
+      }
+      setTimeout(sendLoop, 100); // ~10 fps
+    }
+
+    function renderOverlay(data) {
+      const pose = data.pose;
+      document.querySelectorAll("#poseButtons button").forEach((b) => {
+        b.classList.toggle("active", b.dataset.pose === pose);
+      });
+
+      if (!pose || !data.overlay_box) {
+        meme.style.display = "none";
+        currentPose = null;
+        return;
+      }
+
+      if (pose !== currentPose) {
+        meme.src = `/assets/${pose}`;
+        currentPose = pose;
+      }
+
+      const [x0, y0, x1, y1] = data.overlay_box;
+      const sx = video.clientWidth / (video.videoWidth || 640);
+      const sy = video.clientHeight / (video.videoHeight || 480);
+
+      meme.style.left = `${x0 * sx}px`;
+      meme.style.top = `${y0 * sy}px`;
+      meme.style.width = `${(x1 - x0) * sx}px`;
+      meme.style.height = `${(y1 - y0) * sy}px`;
+      meme.style.display = "block";
+    }
+
+    init().catch((err) => (statusEl.textContent = `Error: ${err.message}`));
+  </script>
+</body>
+</html>
