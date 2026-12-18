@@ -13,7 +13,27 @@
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 16px;
+      gap: 14px;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: center;
+    }
+    .badge {
+      background: #1e2430;
+      border: 1px solid #394867;
+      color: #9ec5ff;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 13px;
+    }
+    .badge.meme {
+      background: #3a234b;
+      border-color: #9d5cff;
+      color: #ebd8ff;
     }
     .stage {
       position: relative;
@@ -29,10 +49,10 @@
       inset: 0;
       width: 100%;
       height: 100%;
-      object-fit: cover;
     }
     video {
-      transform: scaleX(-1); /* mirror locally to match flip_horizontal=true */
+      object-fit: contain;
+      transform: scaleX(-1);
     }
     #meme {
       position: absolute;
@@ -43,7 +63,7 @@
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      max-width: 720px;
+      max-width: 760px;
       justify-content: center;
     }
     button {
@@ -57,12 +77,18 @@
     }
     button:hover { background: #333; }
     button.active { background: #0a84ff; border-color: #0a84ff; }
+    button.meme-btn { border-color: #9d5cff; }
     button.calibrate { background: #1f6f3f; border-color: #2ea043; }
-    #status { font-size: 14px; color: #aaa; }
+    button.secondary { background: #2b2b33; border-color: #555; }
+    #status { font-size: 14px; color: #bbb; text-align: center; }
   </style>
 </head>
 <body>
-  <div id="status">Starting camera and API session...</div>
+  <div class="topbar">
+    <div id="status">Starting camera and API session...</div>
+    <div class="badge" id="poseBadge">Pose: none</div>
+    <div class="badge meme">New: six seven (6-7)</div>
+  </div>
 
   <div class="stage">
     <video id="video" autoplay playsinline muted></video>
@@ -73,6 +99,8 @@
 
   <div class="controls">
     <button class="calibrate" id="calBtn">Calibrate (7s neutral face)</button>
+    <button class="secondary" id="saveCalBtn" title="Saves your calibrated baseline to calibration.json on disk">Save baseline</button>
+    <button class="secondary" id="clearForceBtn">Clear forced pose</button>
   </div>
   <div class="controls" id="poseButtons"></div>
 
@@ -84,58 +112,127 @@
     const ctx = canvas.getContext("2d");
     const meme = document.getElementById("meme");
     const statusEl = document.getElementById("status");
+    const poseBadge = document.getElementById("poseBadge");
     const poseButtonsEl = document.getElementById("poseButtons");
     const calBtn = document.getElementById("calBtn");
+    const saveCalBtn = document.getElementById("saveCalBtn");
+    const clearForceBtn = document.getElementById("clearForceBtn");
 
     let sessionId = null;
     let ws = null;
     let currentPose = null;
+    let sending = false;
+    let loopTimer = null;
+    let calPollTimer = null;
+    let isCalibrating = false;
+    const missingAssets = new Set();
 
     async function init() {
-      // 1. Open webcam
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 } },
+      });
       video.srcObject = stream;
       await video.play();
 
-      // 2. Create API session (flip_horizontal=false since CSS mirrors the preview)
       const sRes = await fetch("/sessions?load_saved_calibration=true&flip_horizontal=false", { method: "POST" });
+      if (!sRes.ok) throw new Error("Failed to create tracking session");
       const sData = await sRes.json();
       sessionId = sData.session_id;
 
-      // 3. Build a button for every pose
       const pRes = await fetch("/poses");
       const pData = await pRes.json();
+      const descriptions = pData.descriptions || {};
+      const assets = pData.assets || {};
+
       pData.poses.forEach((pose) => {
         const btn = document.createElement("button");
-        btn.textContent = pose.replaceAll("_", " ");
+        btn.textContent = pose === "six_seven" ? "six seven (6-7)" : pose.replaceAll("_", " ");
         btn.dataset.pose = pose;
+        btn.title = descriptions[pose] || pose;
+        if (pose === "six_seven") btn.classList.add("meme-btn");
+        if (assets[pose] === false) btn.textContent += " (no asset)";
         btn.onclick = () => forcePose(pose);
         poseButtonsEl.appendChild(btn);
       });
 
-      // 4. Calibration button
+      clearForceBtn.onclick = () => forcePose(null);
+
       calBtn.onclick = async () => {
-        await fetch(`/sessions/${sessionId}/calibrate/start`, {
+        if (!sessionId || isCalibrating) return;
+        const res = await fetch(`/sessions/${sessionId}/calibrate/start`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ duration_s: 7.0, warmup_s: 1.5 }),
         });
+        if (!res.ok) {
+          statusEl.textContent = "Failed to start calibration.";
+          return;
+        }
+        isCalibrating = true;
+        calBtn.disabled = true;
         statusEl.textContent = "Calibrating for 7s — hold a neutral face...";
-        setTimeout(() => (statusEl.textContent = "Calibration finished."), 7500);
+        pollCalibrationStatus();
       };
 
-      // 5. Connect WebSocket for live tracking
+      saveCalBtn.onclick = async () => {
+        if (!sessionId) return;
+        const res = await fetch(`/sessions/${sessionId}/baseline/save`, { method: "POST" });
+        const data = await res.json();
+        statusEl.textContent = res.ok
+          ? `Saved baseline (${data.samples} frames) to calibration.json.`
+          : (data.detail || "Could not save baseline.");
+      };
+
       const proto = location.protocol === "https:" ? "wss" : "ws";
       ws = new WebSocket(`${proto}://${location.host}/ws/${sessionId}`);
       ws.onopen = () => {
         statusEl.textContent = `Live (session ${sessionId.slice(0, 8)})`;
-        sendLoop();
+        scheduleSendLoop();
       };
       ws.onmessage = (event) => {
         const data = JSON.parse(event.data);
+        if (data.error) return;
+        syncCalibrationFromMetrics(data.metrics);
         renderOverlay(data);
       };
-      ws.onclose = () => (statusEl.textContent = "Disconnected");
+      ws.onclose = () => {
+        if (loopTimer) clearTimeout(loopTimer);
+        if (calPollTimer) clearInterval(calPollTimer);
+        statusEl.textContent = "Disconnected";
+      };
+    }
+
+    function syncCalibrationFromMetrics(metrics) {
+      const cal = metrics && metrics.calibration;
+      if (!cal) return;
+      if (cal.active) {
+        isCalibrating = true;
+        calBtn.disabled = true;
+        statusEl.textContent = `Calibrating... ${cal.remaining_s.toFixed(1)}s left (${cal.samples} frames)`;
+      } else if (isCalibrating) {
+        isCalibrating = false;
+        calBtn.disabled = false;
+        if (cal.status === "completed") {
+          statusEl.textContent = `Calibration complete (${cal.samples} frames). Click "Save baseline" to persist.`;
+        } else if (cal.status === "failed") {
+          statusEl.textContent = `Calibration failed: ${cal.error || "not enough frames"}.`;
+        }
+      }
+    }
+
+    async function pollCalibrationStatus() {
+      if (calPollTimer) clearInterval(calPollTimer);
+      calPollTimer = setInterval(async () => {
+        if (!sessionId) return;
+        const res = await fetch(`/sessions/${sessionId}/calibration/status`);
+        if (!res.ok) return;
+        const cal = await res.json();
+        syncCalibrationFromMetrics({ calibration: cal });
+        if (!cal.active) {
+          clearInterval(calPollTimer);
+          calPollTimer = null;
+        }
+      }, 400);
     }
 
     async function forcePose(pose) {
@@ -147,52 +244,83 @@
       });
     }
 
+    function scheduleSendLoop() {
+      if (loopTimer) clearTimeout(loopTimer);
+      loopTimer = setTimeout(sendLoop, 100);
+    }
+
     function sendLoop() {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      if (video.readyState >= 2) {
+      if (!sending && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+        sending = true;
         canvas.width = video.videoWidth;
         canvas.height = video.videoHeight;
-        // Draw mirrored so coordinates match the mirrored <video> element
         ctx.save();
         ctx.scale(-1, 1);
         ctx.drawImage(video, -canvas.width, 0, canvas.width, canvas.height);
         ctx.restore();
 
-        canvas.toBlob((blob) => {
-          if (blob && ws.readyState === WebSocket.OPEN) {
-            blob.arrayBuffer().then((buf) => ws.send(buf));
+        canvas.toBlob(async (blob) => {
+          try {
+            if (blob && ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(await blob.arrayBuffer());
+            }
+          } finally {
+            sending = false;
           }
         }, "image/jpeg", 0.7);
       }
-      setTimeout(sendLoop, 100); // ~10 fps
+      scheduleSendLoop();
+    }
+
+    function getContainedVideoRect() {
+      const boxW = video.clientWidth || 640;
+      const boxH = video.clientHeight || 480;
+      const vidW = video.videoWidth || boxW;
+      const vidH = video.videoHeight || boxH;
+      const scale = Math.min(boxW / vidW, boxH / vidH);
+      const drawW = vidW * scale;
+      const drawH = vidH * scale;
+      const offsetX = (boxW - drawW) / 2;
+      const offsetY = (boxH - drawH) / 2;
+      return { offsetX, offsetY, scale };
     }
 
     function renderOverlay(data) {
       const pose = data.pose;
+      poseBadge.textContent = `Pose: ${pose ? pose.replaceAll("_", " ") : "none"}`;
       document.querySelectorAll("#poseButtons button").forEach((b) => {
         b.classList.toggle("active", b.dataset.pose === pose);
       });
 
-      if (!pose || !data.overlay_box) {
+      if (!pose || !data.overlay_box || missingAssets.has(pose)) {
         meme.style.display = "none";
         currentPose = null;
         return;
       }
 
       if (pose !== currentPose) {
+        meme.onerror = () => {
+          missingAssets.add(pose);
+          meme.style.display = "none";
+        };
+        meme.onload = () => {
+          meme.style.display = "block";
+        };
         meme.src = `/assets/${pose}`;
         currentPose = pose;
       }
 
       const [x0, y0, x1, y1] = data.overlay_box;
-      const sx = video.clientWidth / (video.videoWidth || 640);
-      const sy = video.clientHeight / (video.videoHeight || 480);
+      const { offsetX, offsetY, scale } = getContainedVideoRect();
 
-      meme.style.left = `${x0 * sx}px`;
-      meme.style.top = `${y0 * sy}px`;
-      meme.style.width = `${(x1 - x0) * sx}px`;
-      meme.style.height = `${(y1 - y0) * sy}px`;
-      meme.style.display = "block";
+      meme.style.left = `${offsetX + x0 * scale}px`;
+      meme.style.top = `${offsetY + y0 * scale}px`;
+      meme.style.width = `${(x1 - x0) * scale}px`;
+      meme.style.height = `${(y1 - y0) * scale}px`;
+      if (meme.complete && meme.naturalWidth > 0) {
+        meme.style.display = "block";
+      }
     }
 
     init().catch((err) => (statusEl.textContent = `Error: ${err.message}`));

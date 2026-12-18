@@ -1,17 +1,28 @@
 # It's giving...
 
-<table>
-  <tr>
-    <td><img src="https://github.com/user-attachments/assets/aa5ed48f-70c2-4022-ac7f-87a4c3066a24" width="100%"></td>
-    <td><img src="https://github.com/user-attachments/assets/c764c5eb-c17a-47f2-b4b0-49153c8cb3c0" width="100%"></td>
-  </tr>
-</table>
 
 Pull a face at your webcam. It works out *which* face, and drops the matching
 meme over your head, scaled to follow you around the frame. You can extend and
 add more memes to your heart's desire.
 
 Point Zoom at its virtual camera and the whole call sees it.
+
+# How to Start
+# Install Python 3.12
+1) 
+winget install -e --id Python.Python.3.12
+
+
+2) 
+py -3.12 -m venv venv
+.\venv\Scripts\Activate.ps1
+
+3)
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+
+4)
+uvicorn server:app --host 127.0.0.1 --port 8000
 
 ```bash
 python its_giving.py              # preview + virtual camera
